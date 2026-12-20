@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# cold: move finished folders to cheap storage, verified, and bring them back with one command.
+#
+#   cold push [--yes] [--no-pointer] <path>...  copy to the store, verify every file by checksum, log it,
+#                                                then remove the local copy (asks first unless --yes) and
+#                                                leave <name>.cold.txt in its place
+#   cold fetch <path-or-search> [--to <dir>]     copy it back (never overwrites, keeps the cold copy)
+#   cold ls [search]                             what is in cold storage
+#   cold verify [search]                         check every cold copy is still in the store
+#   cold auto [--apply]                          move what your rules say is finished (dry run by default)
+#   cold drafts [--apply] [--keep N] [dir...]    in every drafts/ folder keep the newest N, move the rest
+#   cold status                                  where the store is and how much room is left
+#   cold init                                    write a starter config and rules file
+#
+# Config: ~/.config/cold/config (shell variables, see `cold init`). Rules for `cold auto`: ~/.config/cold/rules.
+# cold never touches: git repos with tracked files, folders a running program works in, open files,
+# symlinks, system folders, ~/.ssh, ~/.gnupg, its own config, rules, manifest and store, your home
+# folder itself, or anything in COLD_PROTECT.
+set -euo pipefail
+
+VERSION=0.1.0
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/cold
+CONFIG=${COLD_CONFIG:-$CONF_DIR/config}
+# Settings given in the environment win over the config file: save them, read the file, put them back.
+_cold_env=$(declare -px 2>/dev/null | grep -E '^declare -x COLD_[A-Z_]+=' || true)
+# shellcheck disable=SC1090
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+if [ -n "$_cold_env" ]; then eval "$_cold_env"; fi
+unset _cold_env
+
+REMOTE=${COLD_REMOTE-}                 # ssh host ("user@host" or a ~/.ssh/config alias); empty = local folder
+STORE=${COLD_DIR:-cold}                # folder in the store (relative to the remote home, or absolute)
+DRAFTS_STORE=${COLD_DRAFTS_DIR:-$STORE/drafts}
+MANIFEST=${COLD_MANIFEST:-${XDG_DATA_HOME:-$HOME/.local/share}/cold/manifest.tsv}
+RULES=${COLD_RULES:-$CONF_DIR/rules}
+MIN_FREE_GB=${COLD_MIN_FREE_GB:-20}
+AUTO_CAP_GB=${COLD_AUTO_CAP_GB:-50}
+DRAFTS_NAME=${COLD_DRAFTS_NAME:-drafts}
+DRAFTS_KEEP=${COLD_DRAFTS_KEEP:-3}
+PROTECT=${COLD_PROTECT-}               # extra paths never moved, separated by ':'
+TODAY=$(date -u +%F)
+NOW=$(date -u +%FT%TZ)
+
+die() { echo "cold: $*" >&2; exit 1; }
+warn() { echo "cold: $*" >&2; }
+human() { numfmt --to=iec "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+
+# ---------------------------------------------------------------- the store (ssh host or local folder)
+need_store() {
+  if [ -z "$REMOTE" ] && [ "${STORE#/}" = "$STORE" ]; then
+    die "no store set up yet. Run: cold init, then set COLD_REMOTE (an ssh host) or COLD_DIR (an absolute folder) in $CONFIG"
+  fi
+}
+# run a command where the store is; arguments are quoted for the remote shell
+at_store() {
+  if [ -n "$REMOTE" ]; then ssh -n -o BatchMode=yes "$REMOTE" "$(printf '%q ' "$@")"; else "$@"; fi
+}
+target() { if [ -n "$REMOTE" ]; then printf '%s:%s' "$REMOTE" "$1"; else printf '%s' "$1"; fi; }
+store_label() { if [ -n "$REMOTE" ]; then printf '%s:%s' "$REMOTE" "$1"; else printf '%s' "$1"; fi; }
+free_gb() {
+  at_store mkdir -p "$STORE" >/dev/null 2>&1 || true
+  at_store df -k "$STORE" 2>/dev/null | awk 'END { for (i = NF; i > 1; i--) if ($i ~ /^[0-9]+%$/) { print int($(i-1) / 1048576); exit } }'
+}
+
+# ---------------------------------------------------------------- manifest (append-only log, TSV)
+mkdir -p "$(dirname "$MANIFEST")"
+[ -f "$MANIFEST" ] || printf 'when_utc\taction\tlocal_path\tcold_path\tbytes\tfiles\tnote\n' > "$MANIFEST"
+log() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$NOW" "$1" "$2" "$3" "$4" "$5" "${6:-}" >> "$MANIFEST"; }
+sync_manifest() {  # a copy of the manifest lives in the store too, so a lost laptop does not lose the index
+  rsync -as "$MANIFEST" "$(target "$STORE/cold-manifest.tsv")" 2>/dev/null || warn "warning: manifest copy not uploaded"
+}
+
+# ---------------------------------------------------------------- safety
+under() {   # is $1 equal to or inside $2 (trailing slashes ignored)
+  local a=$1 b=$2
+  while [ "$a" != / ] && [ "${a%/}" != "$a" ]; do a=${a%/}; done
+  while [ "$b" != / ] && [ "${b%/}" != "$b" ]; do b=${b%/}; done
+  [ "$b" = / ] && return 0
+  case "$a/" in "$b"/*) return 0 ;; esac
+  return 1
+}
+guard() { [ -n "$2" ] || return 0; under "$1" "$2" && die "refusing $1: $3 ($2)"; under "$2" "$1" && die "refusing $1: it contains $3 ($2)"; return 0; }
+refuse() {
+  local p="$1" x
+  case "$p" in /*/*) ;; *) die "refusing $p: top-level folders are too broad" ;; esac
+  case "$p" in "$HOME"|"$(dirname "$HOME")") die "refusing $p: too broad" ;; esac
+  case "$p" in */.git|*/.git/*) die "refusing $p: git data" ;; esac
+  case "$p" in *$'\t'*|*$'\n'*) die "refusing $p: a tab or newline in the name" ;; esac
+  for x in /bin /boot /dev /etc /lib /lib32 /lib64 /proc /run /sbin /sys /usr; do
+    under "$p" "$x" && die "refusing $p: system folder"
+  done
+  for x in "$HOME/.ssh" "$HOME/.gnupg" "$CONF_DIR" "$(dirname "$CONFIG")" "$(dirname "$RULES")" "$(dirname "$MANIFEST")"; do
+    guard "$p" "$x" "protected"
+  done
+  if [ -z "$REMOTE" ]; then   # a local store must never be moved into itself
+    guard "$p" "$(realpath -m "$STORE")" "the store"
+    case "$DRAFTS_STORE" in /*) guard "$p" "$(realpath -m "$DRAFTS_STORE")" "the drafts store" ;; esac
+  fi
+  if [ -n "$PROTECT" ]; then
+    local IFS=:
+    for x in $PROTECT; do
+      [ -n "$x" ] || continue
+      guard "$p" "${x/#\~/$HOME}" "COLD_PROTECT"
+    done
+  fi
+  if [ -d "$p" ] && git -C "$p" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+     && [ -n "$(git -C "$p" ls-files 2>/dev/null | head -1)" ]; then
+    die "refusing $p: inside a git repo with tracked files (push it to your git host instead)"
+  fi
+  local c t
+  for c in /proc/[0-9]*/cwd; do   # Linux: a program whose working folder is inside it
+    t=$(readlink "$c" 2>/dev/null) || continue
+    under "$t" "$p" && die "refusing $p: a running program works inside it (pid $(basename "$(dirname "$c")"))"
+  done
+  if command -v lsof >/dev/null 2>&1; then
+    if [ -d "$p" ]; then lsof +D "$p" >/dev/null 2>&1 && die "refusing $p: files in it are open"
+    else lsof -- "$p" >/dev/null 2>&1 && die "refusing $p: the file is open"; fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- push
+cmd_push() {
+  local yes=0 pointer=1 root="$STORE" paths=()
+  while [ $# -gt 0 ]; do
+    case "$1" in --yes|-y) yes=1 ;; --no-pointer) pointer=0 ;; --store-dir) root="$2"; shift ;; -*) die "unknown option $1" ;; *) paths+=("$1") ;; esac
+    shift
+  done
+  [ ${#paths[@]} -gt 0 ] || die "usage: cold push [--yes] [--no-pointer] <path>..."
+  local free; free=$(free_gb || true)
+  if [ -n "$free" ]; then [ "$free" -ge "$MIN_FREE_GB" ] || die "the store has ${free} GB free, less than COLD_MIN_FREE_GB=$MIN_FREE_GB"
+  else warn "could not read free space in the store, continuing"; fi
+  local given g p rel dest bytes files diff out rc a
+  for given in "${paths[@]}"; do
+    [ -e "$given" ] || [ -L "$given" ] || die "no such path: $given"
+    g=$given; while [ "$g" != / ] && [ "${g%/}" != "$g" ]; do g=${g%/}; done
+    [ ! -L "$g" ] || die "refusing $given: it is a symlink (push the real path if that is what you mean)"
+    p=$(realpath "$g"); refuse "$p"
+    rel=${p#/}; dest="$root/$TODAY/$rel"
+    bytes=$(du -sb "$p" | cut -f1); files=$(find "$p" -type f | wc -l | tr -d ' ')
+    at_store mkdir -p "$(dirname "$dest")"
+    rc=0
+    if [ -d "$p" ]; then
+      nice -n 10 rsync -aHs --partial "$p/" "$(target "$dest")/"
+      out=$(rsync -aHsn --checksum --out-format='%n' "$p/" "$(target "$dest")/") || rc=$?
+    else
+      nice -n 10 rsync -aHs --partial "$p" "$(target "$dest")"
+      out=$(rsync -aHsn --checksum --out-format='%n' "$p" "$(target "$dest")") || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then   # the checksum pass itself failed: nothing is proven, so nothing is removed
+      log verify-failed "$p" "$dest" "$bytes" "$files" "checksum pass failed, rsync exit $rc, local copy kept"; sync_manifest
+      die "could not verify $p (rsync exit $rc); the local copy is kept"
+    fi
+    diff=$(printf '%s\n' "$out" | grep -v -e '/$' -e '^$' || true)
+    if [ -n "$diff" ]; then
+      log verify-failed "$p" "$dest" "$bytes" "$files" "local copy kept"; sync_manifest
+      die "verify failed for $p (local copy kept): $(echo "$diff" | head -3 | tr '\n' ' ')"
+    fi
+    log push "$p" "$dest" "$bytes" "$files" ""
+    sync_manifest
+    if [ $yes -eq 0 ]; then
+      [ -t 0 ] || { echo "kept $p (no terminal to ask; use --yes). The cold copy stays too."; continue; }
+      a=""; read -r -p "Verified in the store. Remove the local $p? [y/N] " a || true
+      [ "$a" = y ] || [ "$a" = Y ] || { echo "kept $p (the cold copy stays too)"; continue; }
+    fi
+    refuse "$p"   # again: the copy can take hours, something may have started using it meanwhile
+    rm -rf -- "$p"
+    if [ $pointer -eq 1 ]; then
+      printf 'Moved to cold storage on %s\nOriginal: %s\nStored at: %s\nSize: %s bytes, %s files\nBring it back: cold fetch %s\n' \
+        "$TODAY" "$p" "$(store_label "$dest")" "$bytes" "$files" "$p" > "$p.cold.txt"
+    fi
+    echo "cold: $p -> $(store_label "$dest") ($(human "$bytes"), $files files)"
+  done
+}
+
+# ---------------------------------------------------------------- fetch / ls / verify
+lookup() {  # exact path first, then a case-insensitive search; newest push per path
+  awk -F'\t' -v q="$1" 'NR>1 && $2=="push" { if ($3==q) exact[$3]=$4; else if (index(tolower($3), tolower(q))) hit[$3]=$4 }
+    END { n=0; for (k in exact) { print k "\t" exact[k]; n++ }
+          if (n) exit; for (k in hit) print k "\t" hit[k] }' "$MANIFEST"
+}
+
+cmd_fetch() {
+  local q="" to=""
+  while [ $# -gt 0 ]; do case "$1" in --to) to="$2"; shift ;; -*) die "unknown option $1" ;; *) q="$1" ;; esac; shift; done
+  [ -n "$q" ] || die "usage: cold fetch <path-or-search> [--to <dir>]"
+  q=${q%.cold.txt}   # the pointer file works as a name too
+  case "$q" in ./*|../*) q=$(realpath -m "$q") ;; esac
+  local matches; matches=$(lookup "$q")
+  [ -n "$matches" ] || die "nothing in cold storage matches '$q' (see: cold ls)"
+  [ "$(printf '%s\n' "$matches" | wc -l)" -eq 1 ] || { echo "Several matches, be more specific:"; printf '%s\n' "$matches" | cut -f1; exit 1; }
+  local local_path cold_path dest
+  local_path=$(cut -f1 <<<"$matches"); cold_path=$(cut -f2 <<<"$matches")
+  if [ -n "$to" ]; then dest="$(realpath -m "$to")/$(basename "$local_path")"; else dest="$local_path"; fi
+  [ ! -e "$dest" ] || die "$dest already exists; use --to <dir> to restore somewhere else"
+  mkdir -p "$(dirname "$dest")"
+  if at_store test -d "$cold_path" 2>/dev/null; then rsync -aHs "$(target "$cold_path")/" "$dest/"
+  elif at_store test -f "$cold_path" 2>/dev/null; then rsync -aHs "$(target "$cold_path")" "$dest"
+  else die "could not reach $(store_label "$cold_path") (is the store online?)"; fi
+  [ -n "$to" ] || rm -f -- "$local_path.cold.txt"
+  log fetch "$dest" "$cold_path" "$(du -sb "$dest" | cut -f1)" "$(find "$dest" -type f | wc -l | tr -d ' ')" "cold copy kept"
+  sync_manifest
+  echo "cold: restored $dest (the cold copy stays in the store)"
+}
+
+cmd_ls() {
+  awk -F'\t' -v q="${1:-}" 'NR>1 && $2=="push" && (q=="" || index(tolower($3), tolower(q))) { last[$3]=$1 "\t" $5 "\t" $3 }
+    END { for (k in last) print last[k] }' "$MANIFEST" | sort |
+  while IFS=$'\t' read -r when bytes path; do
+    printf '%s  %8s  %s%s\n' "${when%%T*}" "$(human "$bytes")" "$path" "$([ -e "$path" ] && echo '  (also local)')"
+  done
+}
+
+cmd_verify() {
+  local bad=0 cold_path bytes remote
+  while IFS=$'\t' read -r cold_path bytes; do
+    remote=$(at_store du -sk "$cold_path" 2>/dev/null | cut -f1 || true)
+    if [ -n "$remote" ]; then echo "ok       $(store_label "$cold_path")"; else echo "MISSING  $(store_label "$cold_path")"; bad=1; fi
+  done < <(awk -F'\t' -v q="${1:-}" 'NR>1 && $2=="push" && (q=="" || index(tolower($3), tolower(q))) { print $4 "\t" $5 }' "$MANIFEST")
+  return $bad
+}
+
+# ---------------------------------------------------------------- auto (rules)
+newest() {  # newest file time inside $1, ignoring .git, node_modules, build output and pointer files
+  find "$1" \( -name .git -o -name node_modules -o -name dist -o -name .cache \) -prune -o \
+    \( -type f -o -type l \) ! -name '*.cold.txt' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}
+age_seconds() {
+  [[ "$1" =~ ^[0-9]+[mhdw]$ ]] || die "bad age '$1' in $RULES (use 30m, 48h, 14d or 2w)"
+  case "$1" in
+    *m) echo $(( ${1%m} * 60 )) ;; *h) echo $(( ${1%h} * 3600 )) ;;
+    *d) echo $(( ${1%d} * 86400 )) ;; *w) echo $(( ${1%w} * 604800 )) ;;
+    *) die "bad age '$1' in $RULES (use 30m, 48h, 14d or 2w)" ;;
+  esac
+}
+candidates() {
+  [ -f "$RULES" ] || die "no rules file at $RULES (run: cold init)"
+  local now line age pattern secs e n
+  now=$(date +%s)
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}; line=${line%"${line##*[![:space:]]}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    age=${line%%[[:space:]]*}; pattern=${line#"$age"}; pattern=${pattern#"${pattern%%[![:space:]]*}"}
+    [ -n "$pattern" ] || die "rule '$line' has no path pattern"
+    secs=$(age_seconds "$age"); pattern=${pattern/#\~/$HOME}
+    case "$pattern" in /*) ;; *) die "rule '$line': the path must be absolute or start with ~" ;; esac
+    while IFS= read -r e; do   # the rest of the line is one glob; spaces in it are part of the path
+      [ -e "$e" ] && [ ! -L "$e" ] || continue
+      case "$e" in *.cold.txt) continue ;; esac
+      n=$(newest "$e"); [ -n "$n" ] || n=$(stat -c %Y "$e")
+      [ $((now - n)) -ge "$secs" ] && echo "$e"
+    done < <(compgen -G "$pattern" || true)
+  done < "$RULES"
+}
+cmd_auto() {
+  local apply=0 cap total=0 moved=0 skipped=0 p sz list
+  [ "${1:-}" = --apply ] && apply=1
+  list=$(candidates) || exit 1   # a bad rules file fails the run, so cron notices
+  cap=$((AUTO_CAP_GB * 1024 * 1024 * 1024))
+  echo "== cold auto $NOW $([ $apply = 1 ] && echo apply || echo 'dry run (add --apply to move)')"
+  while IFS= read -r p <&3; do
+    [ -e "$p" ] || continue
+    sz=$(du -sb "$p" | cut -f1)
+    [ $((total + sz)) -le "$cap" ] || { echo "reached COLD_AUTO_CAP_GB=$AUTO_CAP_GB, the rest waits for the next run"; break; }
+    if [ $apply = 1 ]; then
+      if "$0" push --yes "$p" </dev/null; then total=$((total + sz)); moved=$((moved + 1)); else skipped=$((skipped + 1)); fi
+    else
+      printf '%8s  %s\n' "$(human "$sz")" "$p"; total=$((total + sz)); moved=$((moved + 1))
+    fi
+  done 3< <(printf '%s\n' "$list" | awk 'NF && !seen[$0]++')
+  echo "== $moved item(s), $(human $total) $([ $apply = 1 ] && echo "moved, $skipped skipped (in use or protected)" || echo "would move")"
+}
+
+# ---------------------------------------------------------------- drafts
+cmd_drafts() {
+  local apply=0 keep=$DRAFTS_KEEP n=0 roots=() dir i line e cutoff
+  while [ $# -gt 0 ]; do
+    case "$1" in --apply) apply=1 ;; --keep) keep="$2"; shift ;; -*) die "unknown option $1" ;; *) roots+=("$1") ;; esac
+    shift
+  done
+  if [ ${#roots[@]} -eq 0 ]; then
+    [ -n "${COLD_DRAFTS_ROOTS-}" ] || die "usage: cold drafts [--apply] [--keep N] <dir>...  (or set COLD_DRAFTS_ROOTS)"
+    IFS=: read -r -a roots <<<"$COLD_DRAFTS_ROOTS"
+    for i in "${!roots[@]}"; do roots[$i]=${roots[$i]/#\~/$HOME}; done
+  fi
+  for i in "${roots[@]}"; do [ -d "$i" ] || die "not a folder: $i"; done
+  cutoff=$(( $(date +%s) - 3600 ))   # never move something touched in the last hour
+  echo "== cold drafts $NOW keep newest $keep per '$DRAFTS_NAME' folder $([ $apply = 1 ] && echo apply || echo 'dry run (add --apply to move)')"
+  while IFS= read -r -d '' dir; do
+    i=0
+    while IFS= read -r line <&4; do
+      e=${line#* }; i=$((i + 1)); [ $i -le "$keep" ] && continue
+      [ "${line%% *}" -lt "$cutoff" ] || continue
+      if [ $apply = 1 ]; then "$0" push --yes --no-pointer --store-dir "$DRAFTS_STORE" "$e" </dev/null && n=$((n + 1))
+      else printf '%8s  %s\n' "$(du -sh "$e" | cut -f1)" "$e"; n=$((n + 1)); fi
+    done 4< <(for e in "$dir"/*; do   # dot entries (.DS_Store and the like) and symlinks are never drafts
+                [ -e "$e" ] && [ ! -L "$e" ] || continue; case "$e" in *.cold.txt) continue ;; esac
+                t=$(newest "$e"); echo "${t:-0} $e"; done | sort -rn)
+  done < <(find "${roots[@]}" \( -name node_modules -o -name .git \) -prune -o -type d -name "$DRAFTS_NAME" -print0 2>/dev/null)
+  echo "== $n draft item(s) $([ $apply = 1 ] && echo moved || echo 'would move')"
+}
+
+# ---------------------------------------------------------------- status / init
+cmd_status() {
+  echo "cold $VERSION"
+  echo "store:     $(store_label "$STORE")$([ -z "$REMOTE" ] && echo '  (local folder)')"
+  local free; free=$(free_gb || true)
+  echo "free:      ${free:-?} GB (pushes stop below COLD_MIN_FREE_GB=$MIN_FREE_GB)"
+  echo "manifest:  $MANIFEST ($(awk -F'\t' 'NR>1 && $2=="push"' "$MANIFEST" | wc -l | tr -d ' ') push(es) logged)"
+  echo "rules:     $RULES $([ -f "$RULES" ] && echo "($(grep -cv '^\s*\(#\|$\)' "$RULES") rule(s))" || echo '(none)')"
+  echo "config:    $CONFIG $([ -f "$CONFIG" ] || echo '(none, run: cold init)')"
+}
+cmd_init() {
+  mkdir -p "$CONF_DIR"
+  if [ ! -f "$CONFIG" ]; then
+    cat > "$CONFIG" <<'EOF'
+# cold config (shell syntax). Pick ONE kind of store.
+
+# A) Any server you can ssh into with a key, including storage boxes and NAS units with SSH + rsync.
+#    Use an alias from ~/.ssh/config if it needs a port or a special key.
+# COLD_REMOTE=user@backup-host
+# COLD_DIR=cold                      # folder on that server, relative to its home or absolute
+
+# B) A folder on this machine: a mounted NAS share, a USB disk, a second drive.
+# COLD_REMOTE=
+# COLD_DIR=/mnt/archive/cold
+
+# COLD_MIN_FREE_GB=20                # refuse to push when the store has less room than this
+# COLD_AUTO_CAP_GB=50                # most `cold auto --apply` moves in one run
+# COLD_PROTECT="$HOME/important:$HOME/Documents/taxes"   # never moved, ':' separated
+# COLD_DRAFTS_ROOTS="$HOME/projects"                     # where `cold drafts` looks for drafts/ folders
+# COLD_DRAFTS_KEEP=3
+EOF
+    echo "wrote $CONFIG (edit it: set COLD_REMOTE / COLD_DIR)"
+  else echo "kept $CONFIG"; fi
+  if [ ! -f "$RULES" ]; then
+    cat > "$RULES" <<'EOF'
+# cold auto rules: <age untouched> <path pattern>. One rule per line. Globs allowed.
+# A folder moves when nothing inside it changed for that long (.git, node_modules and dist are ignored).
+# Ages: 30m, 48h, 14d, 2w.  `cold auto` only lists; `cold auto --apply` moves.
+#
+# 14d ~/projects/*
+# 48h ~/Videos/renders/*
+# 30d ~/Downloads/*.iso
+EOF
+    echo "wrote $RULES (add your rules)"
+  else echo "kept $RULES"; fi
+}
+
+case "${1:-}" in
+  push|fetch|ls|verify|auto|drafts|status) need_store ;;
+esac
+case "${1:-}" in
+  push) shift; cmd_push "$@" ;;
+  fetch) shift; cmd_fetch "$@" ;;
+  ls) shift; cmd_ls "${1:-}" ;;
+  verify) shift; cmd_verify "${1:-}" ;;
+  auto) shift; cmd_auto "${1:-}" ;;
+  drafts) shift; cmd_drafts "$@" ;;
+  status) cmd_status ;;
+  init) cmd_init ;;
+  -V|--version|version) echo "cold $VERSION" ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; [ -n "${1:-}" ] && [ "$1" != -h ] && [ "$1" != --help ] && exit 1; exit 0 ;;
+esac
